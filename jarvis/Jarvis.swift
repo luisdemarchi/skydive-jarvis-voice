@@ -35,7 +35,7 @@ struct Settings {
     var speakCommand = ""             // set by the launcher: path to bin/jarvis-voice
     var usePanel = true               // --no-panel: ignore Skydive's panel (tests the fallback path)
     var enabled = true                // menu: Pause / Resume monitoring
-    var greet = true                  // menu: Greet When Skydive Starts
+    var greet = true                  // menu: Saudar ao abrir o Skydive
 
     /// Saved menu choices (UserDefaults for local.skydive-jarvis-voice.jarvis).
     static let savedKeys = ["remindAfter", "autoStop", "stopAfter", "speak", "enabled", "greet"]
@@ -141,12 +141,12 @@ enum PanelReader {
             guard depth <= 12, visited <= 200 else { return }
             if (attr(e, kAXRoleAttribute) as? String) == kAXButtonRole {
                 switch attr(e, kAXDescriptionAttribute) as? String {
-                case "Speak to Skydive": speak = true
-                case "Cancel voice connection": connecting = true
-                case "Expand voice input", "Mute microphone":
+                case "Speak to Skydive", "Falar com o Skydive": speak = true
+                case "Cancel voice connection", "Cancelar conexão de voz": connecting = true
+                case "Expand voice input", "Mute microphone", "Silenciar microfone", "Expandir entrada de voz":
                     stateButtons += 1
                     let value = ((attr(e, kAXValueAttribute) as? String) ?? "").trimmingCharacters(in: .whitespaces)
-                    if value.lowercased() == idleWord { idleValues += 1 } else { otherValues += 1 }
+                    if [idleWord, "ouvindo", "escutando"].contains(value.lowercased()) { idleValues += 1 } else { otherValues += 1 }
                 default: break
                 }
             }
@@ -449,7 +449,6 @@ final class Jarvis: NSObject, NSMenuDelegate {
 
     func start() {
         setUpStatusItem()
-        prepareGreetings()
         voice.onChange = { [weak self] speaking, waiting in
             guard let self else { return }
             self.badge.update(speaking: speaking, waiting: waiting, position: self.speakBar.position)
@@ -563,7 +562,7 @@ final class Jarvis: NSObject, NSMenuDelegate {
 
         if s.speak && !spokeThisEpisode {
             spokeThisEpisode = true
-            speak("Skydive is still listening, sir.")
+            speak("O Skydive ainda está ouvindo.")
         }
     }
 
@@ -575,50 +574,8 @@ final class Jarvis: NSObject, NSMenuDelegate {
         if o.panel == .notListening { greetedThisStart = false; return }
         guard s.greet, o.panel == .connecting, !greetedThisStart else { return }
         greetedThisStart = true
-        let (key, line) = greetingNow()
-        let cached = greetingFile(key)
-        if FileManager.default.fileExists(atPath: cached.path) {
-            Log.write("greeting (saved audio)")
-            voice.play(cached)          // instant: finishes before Skydive's mic opens
-        } else {
-            Log.write("greeting (live)")
-            voice.say(line)
-            prepareGreetings()
-        }
-    }
-
-    func greetingNow() -> (String, String) {
         let hour = Calendar.current.component(.hour, from: Date())
-        let part = hour < 12 ? "morning" : hour < 18 ? "afternoon" : "evening"
-        return (part, "Good \(part), sir.")
-    }
-
-    /// Saved greeting audio, per voice and time of day, in ~/Library/Caches/Jarvis.
-    func greetingFile(_ part: String) -> URL {
-        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Jarvis", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("greeting-\(currentVoice())-\(part).wav")
-    }
-
-    /// Renders any missing greetings in the background (local neural voice).
-    func prepareGreetings() {
-        guard FileManager.default.isExecutableFile(atPath: s.speakCommand) else { return }
-        let missing = ["morning", "afternoon", "evening"].filter { !FileManager.default.fileExists(atPath: greetingFile($0).path) }
-        guard !missing.isEmpty else { return }
-        let command = s.speakCommand
-        let jobs = missing.map { ($0, greetingFile($0)) }
-        DispatchQueue.global(qos: .utility).async {
-            for (part, url) in jobs {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: command)
-                p.arguments = ["render", "--out", url.path, "Good \(part), sir."]
-                p.standardOutput = FileHandle.nullDevice
-                p.standardError = FileHandle.nullDevice
-                try? p.run(); p.waitUntilExit()
-            }
-            Log.write("greetings saved (\(jobs.count))")
-        }
+        voice.say(hour < 12 ? "Bom dia!" : hour < 18 ? "Boa tarde!" : "Boa noite!")
     }
 
     func keepListening() {
@@ -704,16 +661,14 @@ final class VoiceOut {
         guard current == nil, !queue.isEmpty else { notify(); return }
         let item = queue.removeFirst()
         let p = Process()
+        var fonte: (Pipe, Data)?
         switch item {
         case .text(let t, let maxChars):
-            if FileManager.default.isExecutableFile(atPath: command) {
-                p.executableURL = URL(fileURLWithPath: command)
-                p.arguments = ["say"] + (maxChars > 0 ? ["--max-chars", String(maxChars)] : []) + ["--", t]
-            } else {
-                // Project drive not mounted: built-in British voice, directly.
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
-                p.arguments = ["-v", "Daniel", "-r", "180", t]
-            }
+            let texto = String(t.prefix(maxChars > 0 ? maxChars : 2000))
+            let entrada = Pipe()
+            p.standardInput = entrada
+            fonte = (entrada, Data((texto + "\n").utf8))
+            Voz.configurar(p, command)
             Log.write("speaking (\(t.count) chars)")
         case .file(let url):
             p.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
@@ -728,7 +683,18 @@ final class VoiceOut {
                 self.next()
             }
         }
-        do { try p.run(); current = p }
+        do {
+            try p.run()
+            current = p
+            if let (pipe, dados) = fonte {
+                let handle = pipe.fileHandleForWriting
+                _ = fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1)
+                DispatchQueue.global().async {
+                    try? handle.write(contentsOf: dados)
+                    try? handle.close()
+                }
+            }
+        }
         catch { Log.write("speak failed: \(error.localizedDescription)"); current = nil; next(); return }
         notify()
     }
@@ -739,10 +705,10 @@ final class VoiceOut {
     }
 }
 
-/// "Jarvis speaking…" badge shown in the speak bar's corner while Jarvis talks, so you and
+/// "Jarvis falando…" badge shown in the speak bar's corner while Jarvis talks, so you and
 /// Skydive can see when it's finished. Ignores the mouse; never takes focus.
 final class SpeakingBadge: NSPanel {
-    let label = NSTextField(labelWithString: "Jarvis speaking…")
+    let label = NSTextField(labelWithString: "Jarvis falando…")
 
     init() {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 190, height: 30),
@@ -755,7 +721,7 @@ final class SpeakingBadge: NSPanel {
         hasShadow = true
         ignoresMouseEvents = true
         hidesOnDeactivate = false
-        setAccessibilityLabel("Jarvis speaking")
+        setAccessibilityLabel("Jarvis falando")
 
         let blur = NSVisualEffectView()
         blur.material = .hudWindow
@@ -785,7 +751,7 @@ final class SpeakingBadge: NSPanel {
 
     func update(speaking: Bool, waiting: Int, position: String) {
         guard speaking, position != "hidden" else { orderOut(nil); return }
-        label.stringValue = waiting > 0 ? "Jarvis speaking… (\(waiting) more)" : "Jarvis speaking…"
+        label.stringValue = waiting > 0 ? "Jarvis falando… (\(waiting) more)" : "Jarvis falando…"
         label.setAccessibilityLabel(label.stringValue)
         contentView?.layoutSubtreeIfNeeded()
         setContentSize(contentView?.fittingSize ?? frame.size)
@@ -836,7 +802,7 @@ final class SpeakBar: NSPanel, NSTextFieldDelegate {
 
         let icon = NSImageView(image: NSImage(systemSymbolName: "waveform", accessibilityDescription: nil) ?? NSImage())
         icon.contentTintColor = NSColor(calibratedRed: 0.45, green: 0.85, blue: 1.0, alpha: 1)
-        field.placeholderString = "Jarvis: type, Return to speak"
+        field.placeholderString = "Jarvis: digite e pressione Return para ouvir"
         field.font = .systemFont(ofSize: 13)
         field.isBordered = false
         field.drawsBackground = false
@@ -1037,69 +1003,75 @@ extension Jarvis {
         menu.addItem(.separator())
 
         // Jarvis speaks: the speak bar (also ⌃⌥J) and playback controls.
-        let speakItem = action("Speak Text…", #selector(openSpeakBar))
+        let speakItem = action("Falar texto…", #selector(openSpeakBar))
         speakItem.keyEquivalent = "j"; speakItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(speakItem)
-        let stopSpeak = action("Stop Speaking", #selector(stopSpeaking), enabled: voice.isSpeaking)
+        let stopSpeak = action("Interromper fala", #selector(stopSpeaking), enabled: voice.isSpeaking)
         stopSpeak.keyEquivalent = "."; stopSpeak.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(stopSpeak)
-        menu.addItem(action("Replay Last", #selector(replayLast), enabled: voice.lastText != nil))
+        menu.addItem(action("Repetir última fala", #selector(replayLast), enabled: voice.lastText != nil))
         let posMenu = NSMenu()
         for p in SpeakBar.positions {
             let i = action(p.title, #selector(setBarPosition(_:)), on: speakBar.position == p.id)
             i.representedObject = p.id
             posMenu.addItem(i)
         }
-        let posItem = NSMenuItem(title: "Speak Bar Position", action: nil, keyEquivalent: "")
+        let posItem = NSMenuItem(title: "Posição da barra", action: nil, keyEquivalent: "")
         posItem.submenu = posMenu
         menu.addItem(posItem)
         menu.addItem(.separator())
 
-        menu.addItem(action(s.enabled ? "Pause Monitoring" : "Resume Monitoring", #selector(toggleEnabled)))
+        menu.addItem(action(s.enabled ? "Pausar monitoramento" : "Retomar monitoramento", #selector(toggleEnabled)))
 
         let remind = NSMenu()
         for m in [1, 3, 5, 10, 15, 30] {
             remind.addItem(action("\(m) min", #selector(setRemind(_:)), on: Int(s.remindAfter) == m * 60, tag: m))
         }
-        let remindItem = NSMenuItem(title: "Remind After", action: nil, keyEquivalent: "")
+        let remindItem = NSMenuItem(title: "Lembrar após", action: nil, keyEquivalent: "")
         remindItem.submenu = remind
         menu.addItem(remindItem)
 
-        menu.addItem(action("Auto-Stop When I'm Away", #selector(toggleAutoStop), on: s.autoStop))
+        menu.addItem(action("Parar quando eu estiver ausente", #selector(toggleAutoStop), on: s.autoStop))
         let stopMenu = NSMenu()
         for m in [5, 10, 15, 20, 30, 60] where Double(m * 60) >= s.remindAfter {
             stopMenu.addItem(action("\(m) min", #selector(setStopAfter(_:)), on: Int(s.stopAfter) == m * 60, tag: m))
         }
-        let stopItem = NSMenuItem(title: "Auto-Stop After", action: nil, keyEquivalent: "")
+        let stopItem = NSMenuItem(title: "Parar após", action: nil, keyEquivalent: "")
         stopItem.submenu = stopMenu
         stopItem.isEnabled = s.autoStop
         menu.addItem(stopItem)
 
-        menu.addItem(action("Speak Reminder", #selector(toggleSpeak), on: s.speak))
-        menu.addItem(action("Greet When Skydive Starts", #selector(toggleGreet), on: s.greet))
+        menu.addItem(action("Falar lembrete", #selector(toggleSpeak), on: s.speak))
+        menu.addItem(action("Saudar ao abrir o Skydive", #selector(toggleGreet), on: s.greet))
 
-        // Jarvis Voice: shared with Jarvis Speaker through the voice engine.
         let voices = NSMenu()
-        let engineReady = FileManager.default.isExecutableFile(atPath: s.speakCommand)
-        let current = currentVoice()
-        for (id, title) in [("bm_george", "George (default)"), ("bm_daniel", "Daniel")] {
-            let i = action(title, #selector(setVoice(_:)), on: current == id, enabled: engineReady)
+        for id in Voz.opcoes {
+            let i = action(id == "pf_dora" ? "Dora (Kokoro)" : id,
+                           #selector(setVoice(_:)), on: Voz.atual == id,
+                           enabled: id != "pf_dora" || Voz.disponivel(s.speakCommand))
             i.representedObject = id
             voices.addItem(i)
         }
         voices.addItem(.separator())
-        voices.addItem(action("Play Sample", #selector(playSample), enabled: engineReady))
-        let voiceItem = NSMenuItem(title: "Jarvis Voice", action: nil, keyEquivalent: "")
+        voices.addItem(action("Testar voz", #selector(playSample)))
+        let voiceItem = NSMenuItem(title: "Voz", action: nil, keyEquivalent: "")
         voiceItem.submenu = voices
         menu.addItem(voiceItem)
+        let speed = NSMenu()
+        for rate in Voz.ritmos {
+            speed.addItem(action("\(rate)%", #selector(setRate(_:)), on: Voz.ritmo == rate, tag: rate))
+        }
+        let item = NSMenuItem(title: "Velocidade", action: nil, keyEquivalent: "")
+        item.submenu = speed
+        menu.addItem(item)
         menu.addItem(.separator())
 
         let login = SMAppService.mainApp.status
-        menu.addItem(action("Open at Login", #selector(toggleLogin), on: login == .enabled))
+        menu.addItem(action("Abrir ao iniciar sessão", #selector(toggleLogin), on: login == .enabled))
         if login == .requiresApproval { info("Approve in System Settings → Login Items") }
-        menu.addItem(action("Show Log", #selector(showLog)))
+        menu.addItem(action("Mostrar registro", #selector(showLog)))
         menu.addItem(.separator())
-        menu.addItem(action("Quit Jarvis", #selector(quit)))
+        menu.addItem(action("Encerrar Jarvis", #selector(quit)))
     }
 
     func save(_ key: String, _ value: Any) {
@@ -1131,30 +1103,18 @@ extension Jarvis {
     @objc func stopSpeaking() { voice.stop() }
     @objc func replayLast() { if let t = voice.lastText { voice.say(t, maxChars: 2000) } }
 
-    /// The voice picked for the engine (project .state/neural-voice), default George.
-    func currentVoice() -> String {
-        let project = URL(fileURLWithPath: s.speakCommand).deletingLastPathComponent().deletingLastPathComponent()
-        let file = project.appendingPathComponent(".state/neural-voice")
-        let picked = (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return picked.isEmpty ? "bm_george" : picked
-    }
-    func runEngine(_ args: [String], wait: Bool) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: s.speakCommand)
-        p.arguments = args
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do { try p.run(); if wait { p.waitUntilExit() } } catch { Log.write("voice engine failed: \(error.localizedDescription)") }
-    }
     @objc func setVoice(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        runEngine(["voice", id == "bm_george" ? "default" : id], wait: true)
-        Log.write("jarvis voice=\(id)")
-        prepareGreetings()
+        guard let id = sender.representedObject as? String, Voz.opcoes.contains(id) else { return }
+        save("vozBR", id)
+        playSample()
+    }
+    @objc func setRate(_ sender: NSMenuItem) {
+        guard Voz.ritmos.contains(sender.tag) else { return }
+        save("ritmoBR", sender.tag)
+        playSample()
     }
     @objc func playSample() {
-        let name = currentVoice() == "bm_daniel" ? "Daniel" : "George"
-        voice.say("Good evening, sir. This is \(name), at your service.")
+        voice.say("Olá! Vou responder em português do Brasil.")
     }
     @objc func stopFromMenu() { stopNow(auto: false) }
     @objc func openAccessibility() {
@@ -1171,7 +1131,7 @@ extension Jarvis {
         } catch {
             Log.write("open at login failed: \(error.localizedDescription)")
             let alert = NSAlert()
-            alert.messageText = "Couldn't change Open at Login"
+            alert.messageText = "Couldn't change Abrir ao iniciar sessão"
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }
@@ -1230,4 +1190,59 @@ default:
     let jarvis = Jarvis(settings)
     jarvis.start()
     app.run()
+}
+
+
+enum Voz {
+    static let opcoes = ["Luciana", "Eddy (Português (Brasil))", "Flo (Português (Brasil))", "pf_dora"]
+    static let ritmos = [75, 90, 100, 110, 125, 150]
+    static var atual: String {
+        let id = UserDefaults.standard.string(forKey: "vozBR") ?? ""
+        return opcoes.contains(id) ? id : "Luciana"
+    }
+    static var ritmo: Int {
+        let n = UserDefaults.standard.integer(forKey: "ritmoBR")
+        return ritmos.contains(n) ? n : 100
+    }
+    static func raiz(_ comando: String) -> URL {
+        URL(fileURLWithPath: comando).deletingLastPathComponent().deletingLastPathComponent()
+    }
+    static func disponivel(_ comando: String) -> Bool {
+        let pasta = raiz(comando)
+        return FileManager.default.isExecutableFile(atPath: pasta.appendingPathComponent(".venv-tts/bin/python").path)
+            && ["kokoro-v1.0.onnx", "voices-v1.0.bin"].allSatisfy {
+                FileManager.default.isReadableFile(atPath: pasta.appendingPathComponent("models/tts/" + $0).path)
+            }
+    }
+    static func configurar(_ processo: Process, _ comando: String) {
+        let taxa = String(180 * ritmo / 100)
+        if atual == "pf_dora" && disponivel(comando) {
+            let pasta = raiz(comando)
+            processo.executableURL = pasta.appendingPathComponent(".venv-tts/bin/python")
+            processo.currentDirectoryURL = pasta
+            processo.arguments = ["-I", "-c", dora, String(Double(ritmo) / 100), taxa]
+        } else {
+            processo.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+            processo.arguments = ["-v", atual == "pf_dora" ? "Luciana" : atual, "-r", taxa, "-f", "-"]
+        }
+    }
+
+    // Reprodução no mesmo processo para que o atalho de interrupção corte também o áudio neural.
+    static let dora = """
+    import os, sys
+    text = sys.stdin.read().strip()
+    try:
+        import sounddevice as sd
+        from kokoro_onnx import Kokoro
+        model = Kokoro("models/tts/kokoro-v1.0.onnx", "models/tts/voices-v1.0.bin")
+        samples, rate = model.create(text, voice="pf_dora", lang="pt-br", speed=float(sys.argv[1]))
+        sd.play(samples, rate, blocking=True)
+    except Exception:
+        import tempfile
+        with tempfile.TemporaryFile() as f:
+            f.write(text.encode())
+            f.seek(0)
+            os.dup2(f.fileno(), 0)
+            os.execl("/usr/bin/say", "say", "-v", "Luciana", "-r", sys.argv[2], "-f", "-")
+    """
 }
